@@ -5,6 +5,7 @@ import 'leaflet-draw/dist/leaflet.draw.css';
 import { useState, useEffect, useRef, useMemo, useCallback } from 'react';
 import { Layers, Search, Check, X, Eye, EyeOff, Lock, Unlock, Activity, MapPin, Pencil, Home, Maximize2, Minimize2, BookOpen, ChevronDown, ChevronUp, RotateCcw, Sparkles, Flame, CloudLightning, Download, Users } from 'lucide-react';
 import { JENIS_CONFIG } from '@/components/dashboard/FilterPanel';
+import type { EstimationServiceFailure } from '@/components/dashboard/LogisticAnalysisSection';
 import { DISASTER_CATEGORIES, DashboardLayer } from '@/types/layer';
 import { DEFAULT_DASHBOARD_LAYERS } from '@/data/defaultLayers';
 import {
@@ -91,6 +92,7 @@ interface Props {
     totalKeluarga: number;
     kelurahanDampak?: { namaKelurahan: string; namaKecamatan: string; namaKabupaten: string; namaProvinsi: string; kodeKemendagri?: string }[];
     sekolahDampak?: SekolahDampakItem[];
+    failedServices?: EstimationServiceFailure[];
   }) => void;
   theme: string;
   selectedJenis?: string;
@@ -434,12 +436,59 @@ type KelurahanDampak = {
   kodeKemendagri?: string;
 };
 
+async function fetchWithTimeout(
+  input: RequestInfo | URL,
+  init: RequestInit = {},
+  timeoutMs = 15000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(input, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (err instanceof Error && err.name === 'AbortError') {
+      throw new Error(`Timeout (>${Math.round(timeoutMs / 1000)} detik)`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function extractArcGisError(json: unknown): string | null {
+  const err = (json as { error?: { code?: number; message?: string; details?: string[] } } | null)?.error;
+  if (!err) return null;
+  const codePart = err.code != null ? `Kode ${err.code}: ` : '';
+  const msgPart = err.message || err.details?.[0] || 'Kesalahan layanan ArcGIS';
+  return `${codePart}${msgPart}`.trim();
+}
+
+function escapePopupHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatServiceError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : typeof err === 'string' ? err : 'Gagal terhubung ke layanan';
+  const normalized = raw.trim() || 'Gagal terhubung ke layanan';
+  if (/failed to fetch|networkerror|load failed/i.test(normalized)) {
+    return 'Koneksi terputus / CORS';
+  }
+  return normalized.length > 110 ? `${normalized.slice(0, 107)}...` : normalized;
+}
+
 async function queryDukcapilKelurahan(drawLayer: L.Layer): Promise<KelurahanDampak[]> {
   const queryGeometry = layerToEsriPolygon(drawLayer);
   if (!queryGeometry) return [];
 
   const list: KelurahanDampak[] = [];
   const seen = new Set<string>();
+  let anySucceeded = false;
+  const errors: string[] = [];
 
   // 1. Primary spatial query: BIG Batas Desa/Kelurahan MapServer Layer 0
   try {
@@ -456,65 +505,21 @@ async function queryDukcapilKelurahan(drawLayer: L.Layer): Promise<KelurahanDamp
       where: '1=1',
     });
 
-    const response = await fetch(queryUrl, {
+    const response = await fetchWithTimeout(queryUrl, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: params.toString(),
-    });
+    }, 12000);
 
-    if (response.ok) {
+    if (!response.ok) {
+      errors.push(`BIG HTTP ${response.status}`);
+    } else {
       const json = await response.json();
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      (json.features ?? []).forEach((ft: any) => {
-        const a = ft.attributes ?? {};
-        const prov = a.WADMPR || a.PROVINSI || a.PROV || a.field1 || a.FIELD1 || '';
-        const kab  = a.WADMKK || a.KABUPATEN || a.KAB_KOTA || a.KAB || a.field2 || a.FIELD2 || '';
-        const kec  = a.WADMKC || a.KECAMATAN || a.KEC || a.field3 || a.FIELD3 || '';
-        const kel  = a.NAMOBJ || a.KELURAHAN || a.DESA || a.DESA_KEL || a.field4 || a.FIELD4 || a.NAMWS || a.NAME || '';
-        const kode = a.KDPPUM || a.KDEPUM || a.KDKCUM || a.KDCPUM || a.KODE_WILAYAH || a.KODE_DESA || a.KODE_KEL || a.KODE || a.CODE || '';
-        if (kel || kec || kab) {
-          const key = `${kel}-${kec}-${kab}`;
-          if (!seen.has(key)) {
-            seen.add(key);
-            list.push({
-              namaKelurahan: kel || 'Kelurahan/Desa',
-              namaKecamatan: kec,
-              namaKabupaten: kab,
-              namaProvinsi: prov,
-              kodeKemendagri: kode ? String(kode) : undefined,
-            });
-          }
-        }
-      });
-    }
-  } catch {
-    /* fallback to Kemendagri Dukcapil below */
-  }
-
-  // 2. Secondary spatial query: Kemendagri Dukcapil MapServer Layer 0 if BIG returns empty
-  if (list.length === 0) {
-    try {
-      const queryUrl = `${DUKCAPIL_KEL_URL}/query`;
-      const params = new URLSearchParams({
-        f: 'json',
-        geometry: JSON.stringify(queryGeometry.geometry),
-        geometryType: queryGeometry.geometryType,
-        spatialRel: 'esriSpatialRelIntersects',
-        inSR: '4326',
-        outSR: '4326',
-        returnGeometry: 'false',
-        outFields: '*',
-        where: '1=1',
-      });
-
-      const response = await fetch(queryUrl, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: params.toString(),
-      });
-
-      if (response.ok) {
-        const json = await response.json();
+      const arcErr = extractArcGisError(json);
+      if (arcErr) {
+        errors.push(`BIG ${arcErr}`);
+      } else {
+        anySucceeded = true;
         // eslint-disable-next-line @typescript-eslint/no-explicit-any
         (json.features ?? []).forEach((ft: any) => {
           const a = ft.attributes ?? {};
@@ -538,8 +543,68 @@ async function queryDukcapilKelurahan(drawLayer: L.Layer): Promise<KelurahanDamp
           }
         });
       }
-    } catch {
-      /* fallback below */
+    }
+  } catch (err) {
+    errors.push(`BIG ${formatServiceError(err)}`);
+  }
+
+  // 2. Secondary spatial query: Kemendagri Dukcapil MapServer Layer 0 if BIG returns empty
+  if (list.length === 0) {
+    try {
+      const queryUrl = `${DUKCAPIL_KEL_URL}/query`;
+      const params = new URLSearchParams({
+        f: 'json',
+        geometry: JSON.stringify(queryGeometry.geometry),
+        geometryType: queryGeometry.geometryType,
+        spatialRel: 'esriSpatialRelIntersects',
+        inSR: '4326',
+        outSR: '4326',
+        returnGeometry: 'false',
+        outFields: '*',
+        where: '1=1',
+      });
+
+      const response = await fetchWithTimeout(queryUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: params.toString(),
+      }, 12000);
+
+      if (!response.ok) {
+        errors.push(`Dukcapil HTTP ${response.status}`);
+      } else {
+        const json = await response.json();
+        const arcErr = extractArcGisError(json);
+        if (arcErr) {
+          errors.push(`Dukcapil ${arcErr}`);
+        } else {
+          anySucceeded = true;
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          (json.features ?? []).forEach((ft: any) => {
+            const a = ft.attributes ?? {};
+            const prov = a.WADMPR || a.PROVINSI || a.PROV || a.field1 || a.FIELD1 || '';
+            const kab  = a.WADMKK || a.KABUPATEN || a.KAB_KOTA || a.KAB || a.field2 || a.FIELD2 || '';
+            const kec  = a.WADMKC || a.KECAMATAN || a.KEC || a.field3 || a.FIELD3 || '';
+            const kel  = a.NAMOBJ || a.KELURAHAN || a.DESA || a.DESA_KEL || a.field4 || a.FIELD4 || a.NAMWS || a.NAME || '';
+            const kode = a.KDPPUM || a.KDEPUM || a.KDKCUM || a.KDCPUM || a.KODE_WILAYAH || a.KODE_DESA || a.KODE_KEL || a.KODE || a.CODE || '';
+            if (kel || kec || kab) {
+              const key = `${kel}-${kec}-${kab}`;
+              if (!seen.has(key)) {
+                seen.add(key);
+                list.push({
+                  namaKelurahan: kel || 'Kelurahan/Desa',
+                  namaKecamatan: kec,
+                  namaKabupaten: kab,
+                  namaProvinsi: prov,
+                  kodeKemendagri: kode ? String(kode) : undefined,
+                });
+              }
+            }
+          });
+        }
+      }
+    } catch (err) {
+      errors.push(`Dukcapil ${formatServiceError(err)}`);
     }
   }
 
@@ -559,38 +624,50 @@ async function queryDukcapilKelurahan(drawLayer: L.Layer): Promise<KelurahanDamp
         where: '1=1',
       });
 
-      const response = await fetch(queryUrl, {
+      const response = await fetchWithTimeout(queryUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: params.toString(),
-      });
+      }, 12000);
 
-      if (response.ok) {
+      if (!response.ok) {
+        errors.push(`Hexbin HTTP ${response.status}`);
+      } else {
         const json = await response.json();
-        // eslint-disable-next-line @typescript-eslint/no-explicit-any
-        (json.features ?? []).forEach((ft: any) => {
-          const a = ft.attributes ?? {};
-          const kel = a.namobj || a.desa || a.kelurahan || a.nama_kel || a.kab_kota || 'Wilayah Terdampak';
-          const kec = a.kecamatan || a.wadmkc || '';
-          const kab = a.wadmkk || a.kabupaten || a.kab_kota || '';
-          const prov = a.wadmpr || a.provinsi || '';
-          const kode = a.kdppum || a.kdepum || a.kode_wilayah || a.kode || '';
-          const key = `${kel}-${kec}-${kab}`;
-          if (!seen.has(key)) {
-            seen.add(key);
-            list.push({
-              namaKelurahan: kel,
-              namaKecamatan: kec,
-              namaKabupaten: kab,
-              namaProvinsi: prov,
-              kodeKemendagri: kode ? String(kode) : undefined,
-            });
-          }
-        });
+        const arcErr = extractArcGisError(json);
+        if (arcErr) {
+          errors.push(`Hexbin ${arcErr}`);
+        } else {
+          anySucceeded = true;
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          (json.features ?? []).forEach((ft: any) => {
+            const a = ft.attributes ?? {};
+            const kel = a.namobj || a.desa || a.kelurahan || a.nama_kel || a.kab_kota || 'Wilayah Terdampak';
+            const kec = a.kecamatan || a.wadmkc || '';
+            const kab = a.wadmkk || a.kabupaten || a.kab_kota || '';
+            const prov = a.wadmpr || a.provinsi || '';
+            const kode = a.kdppum || a.kdepum || a.kode_wilayah || a.kode || '';
+            const key = `${kel}-${kec}-${kab}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              list.push({
+                namaKelurahan: kel,
+                namaKecamatan: kec,
+                namaKabupaten: kab,
+                namaProvinsi: prov,
+                kodeKemendagri: kode ? String(kode) : undefined,
+              });
+            }
+          });
+        }
       }
-    } catch {
-      /* ignore */
+    } catch (err) {
+      errors.push(`Hexbin ${formatServiceError(err)}`);
     }
+  }
+
+  if (!anySucceeded && errors.length > 0) {
+    throw new Error(`BIG/Dukcapil/Hexbin gagal (${errors[0]})`);
   }
 
   return list;
@@ -622,11 +699,20 @@ async function queryDapodikSekolahDampak(drawLayer: L.Layer, kodeKemendagri?: st
   const circleRadius = isCircle ? dl.getRadius() : 0;
   const bounds = dl.getBounds ? dl.getBounds() : null;
 
+  let serverOrNetworkFailures = 0;
+  let lastError = '';
+
   for (const t of types) {
     try {
       const url = `/data/dapodik/${t}/${kodeKemendagri}.json`;
-      const res = await fetch(url);
-      if (!res.ok) continue;
+      const res = await fetchWithTimeout(url, {}, 10000);
+      if (!res.ok) {
+        if (res.status >= 500) {
+          serverOrNetworkFailures += 1;
+          lastError = `HTTP ${res.status}`;
+        }
+        continue;
+      }
       const geoJson = await res.json();
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       (geoJson.features ?? []).forEach((ft: any) => {
@@ -685,9 +771,14 @@ async function queryDapodikSekolahDampak(drawLayer: L.Layer, kodeKemendagri?: st
           }
         }
       });
-    } catch {
-      /* ignore */
+    } catch (err) {
+      serverOrNetworkFailures += 1;
+      lastError = formatServiceError(err);
     }
+  }
+
+  if (serverOrNetworkFailures === types.length && lastError) {
+    throw new Error(`Dapodik gagal (${lastError})`);
   }
 
   return result;
@@ -723,13 +814,15 @@ async function queryHexbinRes9Stats(drawLayer: L.Layer): Promise<HexbinStats> {
     where: '1=1',
   });
 
-  const response = await fetch(queryUrl, {
+  const response = await fetchWithTimeout(queryUrl, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
     body: params.toString(),
-  });
-  if (!response.ok) throw new Error(`Query failed: ${response.status}`);
+  }, 15000);
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
   const json = await response.json();
+  const arcErr = extractArcGisError(json);
+  if (arcErr) throw new Error(arcErr);
   const attrs = (json.features?.[0]?.attributes ?? {}) as Record<string, unknown>;
   return {
     countHex: parseNumber(attrs.cnt_hex),
@@ -802,58 +895,60 @@ async function queryBitungBasemapLayer18(drawLayer: L.Layer): Promise<BitungLand
   const queryGeometry = layerToEsriPolygon(drawLayer);
   if (!queryGeometry) return [];
 
+  let token = '';
   try {
-    let token = '';
-    try {
-      const tokRes = await fetch('/api/big-token').then((r) => r.json());
-      if (tokRes?.token) token = tokRes.token;
-    } catch { /* ignore */ }
+    const tokRes = await fetchWithTimeout('/api/big-token', {}, 8000);
+    if (tokRes.ok) {
+      const tokJson = await tokRes.json();
+      if (tokJson?.token) token = tokJson.token;
+    }
+  } catch { /* lanjutkan tanpa token jika gagal */ }
 
-    const queryUrl = 'https://geoservices.big.go.id/rbi/rest/services/BASEMAP/RBI5K_SULAWESI_2024/MapServer/36/query';
-    const queryParams: Record<string, string> = {
-      f: 'json',
-      geometry: JSON.stringify(queryGeometry.geometry),
-      geometryType: queryGeometry.geometryType,
-      spatialRel: 'esriSpatialRelIntersects',
-      inSR: '4326',
-      outSR: '4326',
-      returnGeometry: 'false',
-      outFields: 'JNSPL',
-      groupByFieldsForStatistics: 'JNSPL',
-      outStatistics: JSON.stringify([
-        { statisticType: 'count', onStatisticField: 'OBJECTID', outStatisticFieldName: 'jumlah' },
-      ]),
-      where: '1=1',
-    };
-    if (token) queryParams.token = token;
+  const queryUrl = 'https://geoservices.big.go.id/rbi/rest/services/BASEMAP/RBI5K_SULAWESI_2024/MapServer/36/query';
+  const queryParams: Record<string, string> = {
+    f: 'json',
+    geometry: JSON.stringify(queryGeometry.geometry),
+    geometryType: queryGeometry.geometryType,
+    spatialRel: 'esriSpatialRelIntersects',
+    inSR: '4326',
+    outSR: '4326',
+    returnGeometry: 'false',
+    outFields: 'JNSPL',
+    groupByFieldsForStatistics: 'JNSPL',
+    outStatistics: JSON.stringify([
+      { statisticType: 'count', onStatisticField: 'OBJECTID', outStatisticFieldName: 'jumlah' },
+    ]),
+    where: '1=1',
+  };
+  if (token) queryParams.token = token;
 
-    const params = new URLSearchParams(queryParams);
+  const params = new URLSearchParams(queryParams);
 
-    const response = await fetch(queryUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: params.toString(),
-    });
+  const response = await fetchWithTimeout(queryUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString(),
+  }, 15000);
 
-    if (!response.ok) return [];
-    const json = await response.json();
-    const result: BitungLandCoverStat[] = [];
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const json = await response.json();
+  const arcErr = extractArcGisError(json);
+  if (arcErr) throw new Error(arcErr);
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (json.features ?? []).forEach((ft: any) => {
-      const jnspl = ft.attributes?.JNSPL;
-      const count = Number(ft.attributes?.jumlah || 0);
-      if (jnspl && count > 0) {
-        const label = JNSPL_DICTIONARY[jnspl] || `Fasilitas (${jnspl})`;
-        result.push({ label, count });
-      }
-    });
+  const result: BitungLandCoverStat[] = [];
 
-    // Sort descending by count
-    return result.sort((a, b) => b.count - a.count);
-  } catch {
-    return [];
-  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (json.features ?? []).forEach((ft: any) => {
+    const jnspl = ft.attributes?.JNSPL;
+    const count = Number(ft.attributes?.jumlah || 0);
+    if (jnspl && count > 0) {
+      const label = JNSPL_DICTIONARY[jnspl] || `Fasilitas (${jnspl})`;
+      result.push({ label, count });
+    }
+  });
+
+  // Sort descending by count
+  return result.sort((a, b) => b.count - a.count);
 }
 
 export type HakAtasTanahStat = { label: string; count: number };
@@ -862,48 +957,47 @@ async function queryAtrBpnHakAtasTanah(drawLayer: L.Layer): Promise<HakAtasTanah
   const queryGeometry = layerToEsriPolygon(drawLayer);
   if (!queryGeometry) return [];
 
-  try {
-    const queryUrl = 'https://geospasial.bappenas.go.id/server/rest/services/Produksi/test_hat_sul/MapServer/0/query';
-    const params = new URLSearchParams({
-      f: 'json',
-      geometry: JSON.stringify(queryGeometry.geometry),
-      geometryType: queryGeometry.geometryType,
-      spatialRel: 'esriSpatialRelIntersects',
-      inSR: '4326',
-      outSR: '4326',
-      returnGeometry: 'false',
-      outFields: 'tipehak',
-      groupByFieldsForStatistics: 'tipehak',
-      outStatistics: JSON.stringify([
-        { statisticType: 'count', onStatisticField: 'objectid', outStatisticFieldName: 'jumlah' },
-      ]),
-      where: '1=1',
-    });
+  const queryUrl = 'https://geospasial.bappenas.go.id/server/rest/services/Produksi/test_hat_sul/MapServer/0/query';
+  const params = new URLSearchParams({
+    f: 'json',
+    geometry: JSON.stringify(queryGeometry.geometry),
+    geometryType: queryGeometry.geometryType,
+    spatialRel: 'esriSpatialRelIntersects',
+    inSR: '4326',
+    outSR: '4326',
+    returnGeometry: 'false',
+    outFields: 'tipehak',
+    groupByFieldsForStatistics: 'tipehak',
+    outStatistics: JSON.stringify([
+      { statisticType: 'count', onStatisticField: 'objectid', outStatisticFieldName: 'jumlah' },
+    ]),
+    where: '1=1',
+  });
 
-    const response = await fetch(queryUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: params.toString(),
-    });
+  const response = await fetchWithTimeout(queryUrl, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: params.toString(),
+  }, 15000);
 
-    if (!response.ok) return [];
-    const json = await response.json();
-    const result: HakAtasTanahStat[] = [];
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const json = await response.json();
+  const arcErr = extractArcGisError(json);
+  if (arcErr) throw new Error(arcErr);
 
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    (json.features ?? []).forEach((ft: any) => {
-      const tipehak = ft.attributes?.tipehak || 'Lainnya';
-      const count = Number(ft.attributes?.jumlah || 0);
-      if (tipehak && count > 0) {
-        result.push({ label: tipehak, count });
-      }
-    });
+  const result: HakAtasTanahStat[] = [];
 
-    // Sort descending by count
-    return result.sort((a, b) => b.count - a.count);
-  } catch {
-    return [];
-  }
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  (json.features ?? []).forEach((ft: any) => {
+    const tipehak = ft.attributes?.tipehak || 'Lainnya';
+    const count = Number(ft.attributes?.jumlah || 0);
+    if (tipehak && count > 0) {
+      result.push({ label: tipehak, count });
+    }
+  });
+
+  // Sort descending by count
+  return result.sort((a, b) => b.count - a.count);
 }
 
 export type GeotaggingBitungItem = {
@@ -982,14 +1076,15 @@ async function queryGeotaggingBitung(drawLayer: L.Layer): Promise<GeotaggingBitu
       }
     }
 
-    const res = await fetch('/api/geotagging-bitung', {
+    const res = await fetchWithTimeout('/api/geotagging-bitung', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-    });
+    }, 15000);
 
-    if (!res.ok) return empty;
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const json = await res.json();
+    if (json?.error) throw new Error(String(json.error));
     return {
       total: json.total || 0,
       lakiLaki: json.lakiLaki || 0,
@@ -1005,7 +1100,7 @@ async function queryGeotaggingBitung(drawLayer: L.Layer): Promise<GeotaggingBitu
     };
   } catch (err) {
     console.warn('Gagal query geotagging bitung:', err);
-    return empty;
+    throw err;
   }
 }
 
@@ -3704,196 +3799,281 @@ export default function DashboardLeaflet({
     if (!map) return;
 
     const popupCenter = layer.getBounds ? layer.getBounds().getCenter() : layer.getLatLng();
-    const popup = L.popup({ maxWidth: 320 })
+    const popup = L.popup({ maxWidth: 340 })
       .setLatLng(popupCenter)
       .setContent('<div style="font-size:11px; color:#1f8080; font-weight:bold;">⏳ Menghitung estimasi Cepat Area Terdampak</div>')
       .openOn(map);
 
-    try {
-      const [stats, kelList, sekolahList, landCoverList, hakAtasTanahList, bitungStats] = await Promise.all([
-        queryHexbinRes9Stats(layer),
-        queryDukcapilKelurahan(layer),
-        queryDapodikSekolahDampak(layer, kodeKemendagri),
-        queryBitungBasemapLayer18(layer),
-        queryAtrBpnHakAtasTanah(layer),
-        queryGeotaggingBitung(layer),
-      ]);
+    const [
+      hexbinRes,
+      kelRes,
+      sekolahRes,
+      landCoverRes,
+      hakAtasTanahRes,
+      bitungRes,
+    ] = await Promise.allSettled([
+      queryHexbinRes9Stats(layer),
+      queryDukcapilKelurahan(layer),
+      queryDapodikSekolahDampak(layer, kodeKemendagri),
+      queryBitungBasemapLayer18(layer),
+      queryAtrBpnHakAtasTanah(layer),
+      queryGeotaggingBitung(layer),
+    ]);
 
-      if (bitungStats?.items) {
-        setSelectedGeotaggingBitungData(bitungStats.items);
-      }
+    const serviceResults: {
+      id: string;
+      name: string;
+      result: PromiseSettledResult<unknown>;
+    }[] = [
+      { id: 'hexbin', name: 'Estimasi Kependudukan (SEPAKAT & Hexbin)', result: hexbinRes },
+      { id: 'wilayah', name: 'Wilayah Terdampak (BIG / Dukcapil)', result: kelRes },
+      { id: 'dapodik', name: 'Sekolah Terdampak (Dapodik)', result: sekolahRes },
+      { id: 'landcover', name: 'Penutup Lahan & Fasilitas (BIG 2024)', result: landCoverRes },
+      { id: 'hat', name: 'Status Hak Atas Tanah (ATR/BPN)', result: hakAtasTanahRes },
+      { id: 'bitung', name: 'Geotagging Penduduk (Kota Bitung)', result: bitungRes },
+    ];
 
-      // Group kelurahanDampak by Provinsi & Kabupaten for clean popup display
-      type RegionGroup = { prov: string; kab: string; kels: string[] };
-      const regionGroups: RegionGroup[] = [];
+    const failedServices: EstimationServiceFailure[] = [];
+    let succeededCount = 0;
 
-      kelList.forEach((k) => {
-        const rawKel = k.namaKelurahan && k.namaKelurahan !== '-' ? k.namaKelurahan : 'Kelurahan Terdampak';
-        const rawProv = k.namaProvinsi && k.namaProvinsi !== '-' ? k.namaProvinsi : '';
-        const rawKab = k.namaKabupaten && k.namaKabupaten !== '-' ? k.namaKabupaten : (k.namaKecamatan && k.namaKecamatan !== '-' ? k.namaKecamatan : '');
-        const prov = rawProv || 'Wilayah Terdampak';
-        const kab = rawKab;
-
-        let group = regionGroups.find((g) => g.prov === prov && g.kab === kab);
-        if (!group) {
-          group = { prov, kab, kels: [] };
-          regionGroups.push(group);
-        }
-        if (rawKel && !group.kels.includes(rawKel)) {
-          group.kels.push(rawKel);
-        }
-      });
-
-      const validRegionGroups = regionGroups.filter((g) => g.kels.length > 0);
-
-      const kelHtml = validRegionGroups.length > 0
-        ? `<div style="margin-top:8px; padding-top:6px; border-top:1.5px solid #E2E8F0;">
-             <div style="font-weight:700; color:#0a1e36; margin-bottom:4px; font-size:11px;">🏛️ Wilayah Terdampak (${kelList.length} Kel/Desa):</div>
-             <div style="max-height:110px; overflow-y:auto; font-size:10px; color:#334155;">
-               ${validRegionGroups.map((g) => {
-                 const title = g.kab ? `📍 ${g.prov}, ${g.kab}` : `📍 ${g.prov}`;
-                 return `
-                   <div style="background:#F8FAFC; border:1px solid #E2E8F0; border-radius:6px; padding:4px 6px; margin-bottom:4px;">
-                     <div style="font-weight:700; color:#0a1e36;">${title}</div>
-                     <div style="color:#475569; margin-top:2px;">• <b>Kel/Desa:</b> ${
-                       g.kels.map((kName) => {
-                         const item = kelList.find((x) => x.namaKelurahan === kName);
-                         return item?.kodeKemendagri
-                           ? `${kName} <span style="font-size:9px; background:#E2E8F0; padding:1px 4px; border-radius:4px; font-weight:bold; color:#0F172A;">(${item.kodeKemendagri})</span>`
-                           : kName;
-                       }).join(', ')
-                     }</div>
-                   </div>
-                 `;
-               }).join('')}
-             </div>
-           </div>`
-        : '';
-
-      const landCoverHtml = landCoverList.length > 0
-        ? `<div style="margin-top:8px; padding-top:6px; border-top:1.5px solid #E2E8F0;">
-             <div style="font-weight:700; color:#0a1e36; margin-bottom:4px; font-size:11px;">🏗️ Penutup Lahan & Fasilitas (BIG 2024):</div>
-             <div style="max-height:100px; overflow-y:auto; font-size:10px; color:#334155; background:#F8FAFC; border:1px solid #E2E8F0; border-radius:6px; padding:4px 6px;">
-               ${landCoverList.map((lc) => `
-                 <div style="display:flex; justify-content:space-between; border-bottom:1px border-slate-100 py-0.5;">
-                   <span style="font-medium; color:#475569;">• ${lc.label}:</span>
-                   <b style="color:#0a1e36;">${lc.count.toLocaleString('id')}</b>
-                 </div>
-               `).join('')}
-             </div>
-           </div>`
-        : '';
-
-      const hakAtasTanahHtml = hakAtasTanahList.length > 0
-        ? `<div style="margin-top:8px; padding-top:6px; border-top:1.5px solid #E2E8F0;">
-             <div style="font-weight:700; color:#0a1e36; margin-bottom:4px; font-size:11px;">📜 Status Hak Atas Tanah (ATR/BPN):</div>
-             <div style="max-height:100px; overflow-y:auto; font-size:10px; color:#334155; background:#F8FAFC; border:1px solid #E2E8F0; border-radius:6px; padding:4px 6px;">
-               ${hakAtasTanahList.map((hat) => `
-                 <div style="display:flex; justify-content:space-between; border-bottom:1px border-slate-100 py-0.5;">
-                   <span style="font-medium; color:#475569;">• ${hat.label}:</span>
-                   <b style="color:#8B5CF6;">${hat.count.toLocaleString('id')}</b>
-                 </div>
-               `).join('')}
-             </div>
-           </div>`
-        : '';
-
-      const geotaggingBitungHtml = bitungStats.total > 0
-        ? `<div style="margin-top:8px; padding-top:6px; border-top:1.5px solid #E2E8F0;">
-             <div style="font-weight:700; color:#059669; margin-bottom:4px; font-size:11px; display:flex; align-items:center; justify-content:space-between;">
-               <span>🟢 Geotagging Penduduk (Kota Bitung):</span>
-               <span style="font-size:9.5px; background:#ECFDF5; color:#065F46; padding:1px 5px; border-radius:4px; font-weight:700; border:1px solid #A7F3D0;">
-                 ${bitungStats.total.toLocaleString('id')} Jiwa
-               </span>
-             </div>
-             <div style="background:#F0FDF4; border:1px solid #BBF7D0; border-radius:6px; padding:5px 8px; font-size:10px; color:#1E293B;">
-               <div style="display:flex; justify-content:space-between; margin-bottom:2px;">
-                 <span>👨 Laki-laki:</span>
-                 <b style="color:#0284C7;">${bitungStats.lakiLaki.toLocaleString('id')} Jiwa</b>
-               </div>
-               <div style="display:flex; justify-content:space-between; margin-bottom:2px;">
-                 <span>👩 Perempuan:</span>
-                 <b style="color:#EC4899;">${bitungStats.perempuan.toLocaleString('id')} Jiwa</b>
-               </div>
-               ${bitungStats.lainnya > 0 ? `
-               <div style="display:flex; justify-content:space-between; margin-bottom:2px;">
-                 <span>❓ Belum Tercatat:</span>
-                 <b style="color:#64748B;">${bitungStats.lainnya.toLocaleString('id')} Jiwa</b>
-               </div>` : ''}
-               ${bitungStats.anakTotal > 0 ? `
-               <div style="display:flex; justify-content:space-between; margin-bottom:2px; margin-top:4px; padding-top:3px; border-top:1px dashed #A7F3D0;">
-                 <span>🧒 Anak-anak (&lt;18 thn):</span>
-                 <b style="color:#0D9488;">${bitungStats.anakTotal.toLocaleString('id')} Jiwa</b>
-               </div>
-               <div style="display:flex; justify-content:space-between; font-size:9px; color:#475569; margin-bottom:3px; background:#E6FFFA; padding:2px 5px; border-radius:4px; border:1px solid #CCFBF1;">
-                 <span>👶 Balita (0-4): <b style="color:#0F766E;">${bitungStats.anakBalita.toLocaleString('id')}</b></span>
-                 <span>🧒 Anak (5-11): <b style="color:#0F766E;">${bitungStats.anakSd.toLocaleString('id')}</b></span>
-                 <span>🧑 Remaja (12-17): <b style="color:#0F766E;">${bitungStats.anakRemaja.toLocaleString('id')}</b></span>
-               </div>` : ''}
-               ${bitungStats.lansia > 0 ? `
-               <div style="display:flex; justify-content:space-between; margin-bottom:2px;">
-                 <span>👴 Lansia:</span>
-                 <b style="color:#D97706;">${bitungStats.lansia.toLocaleString('id')} Jiwa</b>
-               </div>` : ''}
-               ${bitungStats.disabilitas > 0 ? `
-               <div style="display:flex; justify-content:space-between; margin-bottom:2px;">
-                 <span>♿ Disabilitas:</span>
-                 <b style="color:#7C3AED;">${bitungStats.disabilitas.toLocaleString('id')} Jiwa</b>
-               </div>` : ''}
-               <div style="margin-top:6px; padding-top:4px; border-top:1px dashed #86EFAC;">
-                 <button 
-                   id="btn-open-geotagging-modal"
-                   type="button"
-                   onclick="window.__openGeotaggingBitungModal && window.__openGeotaggingBitungModal()"
-                   style="width:100%; padding:5px 8px; background:#059669; color:#FFFFFF; border:none; border-radius:5px; font-size:10px; font-weight:700; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:4px; box-shadow:0 1px 2px rgba(0,0,0,0.05);"
-                   onmouseover="this.style.background='#047857'"
-                   onmouseout="this.style.background='#059669'"
-                 >
-                   <span>📋 Tampilkan Data (${bitungStats.total.toLocaleString('id')})</span>
-                 </button>
-               </div>
-             </div>
-           </div>`
-        : '';
-
-      const content = `
-        <div style="font-family:sans-serif; min-width:260px; font-size:11px; color:#0F172A;">
-          <div style="border-bottom:1.5px solid #E2E8F0; padding-bottom:6px; margin-bottom:8px;">
-            <div style="font-weight:700; color:#0a1e36; line-height:1.3;">Estimasi Cepat Area terdampak</div>
-            <div style="font-size:9.5px; color:#64748B; margin-top:2px;">(Estimasi Agregat SEPAKAT & Hexbin)</div>
-          </div>
-          <div style="display:flex; justify-content:space-between; margin-bottom:2px;"><span>👨 Laki-laki:</span><b>${stats.totalLakiLaki.toLocaleString('id')}</b></div>
-          <div style="display:flex; justify-content:space-between; margin-bottom:2px;"><span>👩 Perempuan:</span><b>${stats.totalPerempuan.toLocaleString('id')}</b></div>
-          <div style="display:flex; justify-content:space-between; margin-bottom:2px;"><span>👴 Lansia:</span><b>${stats.totalLansia.toLocaleString('id')}</b></div>
-          <div style="display:flex; justify-content:space-between; margin-bottom:2px;"><span>🧒 Balita:</span><b>${stats.totalBalita.toLocaleString('id')}</b></div>
-          <div style="display:flex; justify-content:space-between; margin-bottom:2px; color:#06B6D4;"><span>🧾 Disabilitas Berat (PD1):</span><b>${stats.totalPd1.toLocaleString('id')}</b></div>
-          <div style="display:flex; justify-content:space-between; margin-bottom:2px; color:#8B5CF6;"><span>📊 Disabilitas Sedang (PD2):</span><b>${stats.totalPd2.toLocaleString('id')}</b></div>
-          <div style="display:flex; justify-content:space-between; margin-top:4px; padding-top:4px; border-top:1px dashed #DDD;"><span>🏠 Total Keluarga:</span><b>${stats.totalKeluarga.toLocaleString('id')}</b></div>
-          ${kelHtml}
-          ${landCoverHtml}
-          ${hakAtasTanahHtml}
-          ${geotaggingBitungHtml}
-        </div>
-      `;
-      popup.setContent(content);
-      layer.bindPopup(content);
-
-      if (onDrawEstimation) {
-        onDrawEstimation({
-          totalPopulasi: stats.totalLakiLaki + stats.totalPerempuan,
-          totalLakiLaki: stats.totalLakiLaki,
-          totalPerempuan: stats.totalPerempuan,
-          totalLansia: stats.totalLansia,
-          totalBalita: stats.totalBalita,
-          totalPd1: stats.totalPd1,
-          totalPd2: stats.totalPd2,
-          totalKeluarga: stats.totalKeluarga,
-          kelurahanDampak: kelList,
-          sekolahDampak: sekolahList,
+    serviceResults.forEach(({ id, name, result }) => {
+      if (result.status === 'fulfilled') {
+        succeededCount += 1;
+      } else {
+        failedServices.push({
+          id,
+          name,
+          reason: formatServiceError(result.reason),
         });
       }
-    } catch {
-      popup.setContent('<div style="font-size:11px; color:red;">Gagal menghitung estimasi kependudukan.</div>');
+    });
+
+    const stats: HexbinStats | null = hexbinRes.status === 'fulfilled' ? hexbinRes.value : null;
+    const kelList: KelurahanDampak[] = kelRes.status === 'fulfilled' ? kelRes.value : [];
+    const sekolahList: SekolahDampakItem[] = sekolahRes.status === 'fulfilled' ? sekolahRes.value : [];
+    const landCoverList: BitungLandCoverStat[] = landCoverRes.status === 'fulfilled' ? landCoverRes.value : [];
+    const hakAtasTanahList: HakAtasTanahStat[] = hakAtasTanahRes.status === 'fulfilled' ? hakAtasTanahRes.value : [];
+    const bitungStats: GeotaggingBitungStats | null = bitungRes.status === 'fulfilled' ? bitungRes.value : null;
+
+    setSelectedGeotaggingBitungData(bitungStats?.items ?? []);
+
+    if (succeededCount === 0) {
+      const errorContent = `
+        <div style="font-family:sans-serif; min-width:260px; font-size:11px; color:#7F1D1D;">
+          <div style="font-weight:700; color:#B91C1C; margin-bottom:4px;">❌ Seluruh layanan estimasi cepat gagal dihubungi</div>
+          <div style="background:#FEF2F2; border:1px solid #FECACA; border-radius:6px; padding:6px 8px; font-size:10px; max-height:140px; overflow-y:auto;">
+            ${failedServices.map((s) => `<div style="margin-bottom:3px;">• <b>${escapePopupHtml(s.name)}:</b> ${escapePopupHtml(s.reason)}</div>`).join('')}
+          </div>
+        </div>
+      `;
+      popup.setContent(errorContent);
+      layer.bindPopup(errorContent);
+      return;
+    }
+
+    // Group kelurahanDampak by Provinsi & Kabupaten for clean popup display
+    type RegionGroup = { prov: string; kab: string; kels: string[] };
+    const regionGroups: RegionGroup[] = [];
+
+    kelList.forEach((k) => {
+      const rawKel = k.namaKelurahan && k.namaKelurahan !== '-' ? k.namaKelurahan : 'Kelurahan Terdampak';
+      const rawProv = k.namaProvinsi && k.namaProvinsi !== '-' ? k.namaProvinsi : '';
+      const rawKab = k.namaKabupaten && k.namaKabupaten !== '-' ? k.namaKabupaten : (k.namaKecamatan && k.namaKecamatan !== '-' ? k.namaKecamatan : '');
+      const prov = rawProv || 'Wilayah Terdampak';
+      const kab = rawKab;
+
+      let group = regionGroups.find((g) => g.prov === prov && g.kab === kab);
+      if (!group) {
+        group = { prov, kab, kels: [] };
+        regionGroups.push(group);
+      }
+      if (rawKel && !group.kels.includes(rawKel)) {
+        group.kels.push(rawKel);
+      }
+    });
+
+    const validRegionGroups = regionGroups.filter((g) => g.kels.length > 0);
+
+    const kelHtml = validRegionGroups.length > 0
+      ? `<div style="margin-top:8px; padding-top:6px; border-top:1.5px solid #E2E8F0;">
+           <div style="font-weight:700; color:#0a1e36; margin-bottom:4px; font-size:11px;">🏛️ Wilayah Terdampak (${kelList.length} Kel/Desa):</div>
+           <div style="max-height:110px; overflow-y:auto; font-size:10px; color:#334155;">
+             ${validRegionGroups.map((g) => {
+               const title = g.kab ? `📍 ${escapePopupHtml(g.prov)}, ${escapePopupHtml(g.kab)}` : `📍 ${escapePopupHtml(g.prov)}`;
+               return `
+                 <div style="background:#F8FAFC; border:1px solid #E2E8F0; border-radius:6px; padding:4px 6px; margin-bottom:4px;">
+                   <div style="font-weight:700; color:#0a1e36;">${title}</div>
+                   <div style="color:#475569; margin-top:2px;">• <b>Kel/Desa:</b> ${
+                     g.kels.map((kName) => {
+                       const item = kelList.find((x) => x.namaKelurahan === kName);
+                       return item?.kodeKemendagri
+                         ? `${escapePopupHtml(kName)} <span style="font-size:9px; background:#E2E8F0; padding:1px 4px; border-radius:4px; font-weight:bold; color:#0F172A;">(${escapePopupHtml(item.kodeKemendagri)})</span>`
+                         : escapePopupHtml(kName);
+                     }).join(', ')
+                   }</div>
+                 </div>
+               `;
+             }).join('')}
+           </div>
+         </div>`
+      : '';
+
+    const landCoverHtml = landCoverList.length > 0
+      ? `<div style="margin-top:8px; padding-top:6px; border-top:1.5px solid #E2E8F0;">
+           <div style="font-weight:700; color:#0a1e36; margin-bottom:4px; font-size:11px;">🏗️ Penutup Lahan & Fasilitas (BIG 2024):</div>
+           <div style="max-height:100px; overflow-y:auto; font-size:10px; color:#334155; background:#F8FAFC; border:1px solid #E2E8F0; border-radius:6px; padding:4px 6px;">
+             ${landCoverList.map((lc) => `
+               <div style="display:flex; justify-content:space-between; border-bottom:1px solid #F1F5F9; padding:2px 0;">
+                 <span style="font-weight:500; color:#475569;">• ${escapePopupHtml(lc.label)}:</span>
+                 <b style="color:#0a1e36;">${lc.count.toLocaleString('id')}</b>
+               </div>
+             `).join('')}
+           </div>
+         </div>`
+      : '';
+
+    const hakAtasTanahHtml = hakAtasTanahList.length > 0
+      ? `<div style="margin-top:8px; padding-top:6px; border-top:1.5px solid #E2E8F0;">
+           <div style="font-weight:700; color:#0a1e36; margin-bottom:4px; font-size:11px;">📜 Status Hak Atas Tanah (ATR/BPN):</div>
+           <div style="max-height:100px; overflow-y:auto; font-size:10px; color:#334155; background:#F8FAFC; border:1px solid #E2E8F0; border-radius:6px; padding:4px 6px;">
+             ${hakAtasTanahList.map((hat) => `
+               <div style="display:flex; justify-content:space-between; border-bottom:1px solid #F1F5F9; padding:2px 0;">
+                 <span style="font-weight:500; color:#475569;">• ${escapePopupHtml(hat.label)}:</span>
+                 <b style="color:#8B5CF6;">${hat.count.toLocaleString('id')}</b>
+               </div>
+             `).join('')}
+           </div>
+         </div>`
+      : '';
+
+    const geotaggingBitungHtml = bitungStats && bitungStats.total > 0
+      ? `<div style="margin-top:8px; padding-top:6px; border-top:1.5px solid #E2E8F0;">
+           <div style="font-weight:700; color:#059669; margin-bottom:4px; font-size:11px; display:flex; align-items:center; justify-content:space-between;">
+             <span>🟢 Geotagging Penduduk (Kota Bitung):</span>
+             <span style="font-size:9.5px; background:#ECFDF5; color:#065F46; padding:1px 5px; border-radius:4px; font-weight:700; border:1px solid #A7F3D0;">
+               ${bitungStats.total.toLocaleString('id')} Jiwa
+             </span>
+           </div>
+           <div style="background:#F0FDF4; border:1px solid #BBF7D0; border-radius:6px; padding:5px 8px; font-size:10px; color:#1E293B;">
+             <div style="display:flex; justify-content:space-between; margin-bottom:2px;">
+               <span>👨 Laki-laki:</span>
+               <b style="color:#0284C7;">${bitungStats.lakiLaki.toLocaleString('id')} Jiwa</b>
+             </div>
+             <div style="display:flex; justify-content:space-between; margin-bottom:2px;">
+               <span>👩 Perempuan:</span>
+               <b style="color:#EC4899;">${bitungStats.perempuan.toLocaleString('id')} Jiwa</b>
+             </div>
+             ${bitungStats.lainnya > 0 ? `
+             <div style="display:flex; justify-content:space-between; margin-bottom:2px;">
+               <span>❓ Belum Tercatat:</span>
+               <b style="color:#64748B;">${bitungStats.lainnya.toLocaleString('id')} Jiwa</b>
+             </div>` : ''}
+             ${bitungStats.anakTotal > 0 ? `
+             <div style="display:flex; justify-content:space-between; margin-bottom:2px; margin-top:4px; padding-top:3px; border-top:1px dashed #A7F3D0;">
+               <span>🧒 Anak-anak (&lt;18 thn):</span>
+               <b style="color:#0D9488;">${bitungStats.anakTotal.toLocaleString('id')} Jiwa</b>
+             </div>
+             <div style="display:flex; justify-content:space-between; font-size:9px; color:#475569; margin-bottom:3px; background:#E6FFFA; padding:2px 5px; border-radius:4px; border:1px solid #CCFBF1;">
+               <span>👶 Balita (0-4): <b style="color:#0F766E;">${bitungStats.anakBalita.toLocaleString('id')}</b></span>
+               <span>🧒 Anak (5-11): <b style="color:#0F766E;">${bitungStats.anakSd.toLocaleString('id')}</b></span>
+               <span>🧑 Remaja (12-17): <b style="color:#0F766E;">${bitungStats.anakRemaja.toLocaleString('id')}</b></span>
+             </div>` : ''}
+             ${bitungStats.lansia > 0 ? `
+             <div style="display:flex; justify-content:space-between; margin-bottom:2px;">
+               <span>👴 Lansia:</span>
+               <b style="color:#D97706;">${bitungStats.lansia.toLocaleString('id')} Jiwa</b>
+             </div>` : ''}
+             ${bitungStats.disabilitas > 0 ? `
+             <div style="display:flex; justify-content:space-between; margin-bottom:2px;">
+               <span>♿ Disabilitas:</span>
+               <b style="color:#7C3AED;">${bitungStats.disabilitas.toLocaleString('id')} Jiwa</b>
+             </div>` : ''}
+             <div style="margin-top:6px; padding-top:4px; border-top:1px dashed #86EFAC;">
+               <button 
+                 id="btn-open-geotagging-modal"
+                 type="button"
+                 onclick="window.__openGeotaggingBitungModal && window.__openGeotaggingBitungModal()"
+                 style="width:100%; padding:5px 8px; background:#059669; color:#FFFFFF; border:none; border-radius:5px; font-size:10px; font-weight:700; cursor:pointer; display:flex; align-items:center; justify-content:center; gap:4px; box-shadow:0 1px 2px rgba(0,0,0,0.05);"
+                 onmouseover="this.style.background='#047857'"
+                 onmouseout="this.style.background='#059669'"
+               >
+                 <span>📋 Tampilkan Data (${bitungStats.total.toLocaleString('id')})</span>
+               </button>
+             </div>
+           </div>
+         </div>`
+      : '';
+
+    const hexbinBodyHtml = stats
+      ? `
+        <div style="display:flex; justify-content:space-between; margin-bottom:2px;"><span>👨 Laki-laki:</span><b>${stats.totalLakiLaki.toLocaleString('id')}</b></div>
+        <div style="display:flex; justify-content:space-between; margin-bottom:2px;"><span>👩 Perempuan:</span><b>${stats.totalPerempuan.toLocaleString('id')}</b></div>
+        <div style="display:flex; justify-content:space-between; margin-bottom:2px;"><span>👴 Lansia:</span><b>${stats.totalLansia.toLocaleString('id')}</b></div>
+        <div style="display:flex; justify-content:space-between; margin-bottom:2px;"><span>🧒 Balita:</span><b>${stats.totalBalita.toLocaleString('id')}</b></div>
+        <div style="display:flex; justify-content:space-between; margin-bottom:2px; color:#06B6D4;"><span>🧾 Disabilitas Berat (PD1):</span><b>${stats.totalPd1.toLocaleString('id')}</b></div>
+        <div style="display:flex; justify-content:space-between; margin-bottom:2px; color:#8B5CF6;"><span>📊 Disabilitas Sedang (PD2):</span><b>${stats.totalPd2.toLocaleString('id')}</b></div>
+        <div style="display:flex; justify-content:space-between; margin-top:4px; padding-top:4px; border-top:1px dashed #DDD;"><span>🏠 Total Keluarga:</span><b>${stats.totalKeluarga.toLocaleString('id')}</b></div>
+      `
+      : `
+        <div style="background:#FFFBEB; border:1px solid #FDE68A; color:#92400E; border-radius:6px; padding:5px 7px; font-size:10px; margin-bottom:4px;">
+          ⚠️ Data agregat SEPAKAT &amp; Hexbin gagal dimuat — menampilkan hasil dari layanan lain yang berhasil.
+        </div>
+      `;
+
+    const failedServicesHtml = failedServices.length > 0
+      ? `<div style="margin-top:8px; padding-top:6px; border-top:1.5px solid #FDE68A;">
+           <div style="font-weight:700; color:#B45309; margin-bottom:4px; font-size:10.5px;">⚠️ Sebagian Layanan Gagal (${failedServices.length}/6)</div>
+           <div style="background:#FFFBEB; border:1px solid #FDE68A; border-radius:6px; padding:5px 7px; font-size:9.5px; color:#78350F; max-height:95px; overflow-y:auto;">
+             ${failedServices.map((s) => `<div style="margin-bottom:2px;">• <b>${escapePopupHtml(s.name)}:</b> ${escapePopupHtml(s.reason)}</div>`).join('')}
+             <div style="margin-top:4px; padding-top:3px; border-top:1px dashed #FCD34D; color:#92400E; font-weight:600;">
+               Data dari layanan lain yang berhasil tetap ditampilkan.
+             </div>
+           </div>
+         </div>`
+      : '';
+
+    const content = `
+      <div style="font-family:sans-serif; min-width:260px; font-size:11px; color:#0F172A;">
+        <div style="border-bottom:1.5px solid #E2E8F0; padding-bottom:6px; margin-bottom:8px;">
+          <div style="font-weight:700; color:#0a1e36; line-height:1.3;">Estimasi Cepat Area terdampak</div>
+          <div style="font-size:9.5px; color:#64748B; margin-top:2px;">(Estimasi Agregat SEPAKAT &amp; Hexbin)</div>
+        </div>
+        ${hexbinBodyHtml}
+        ${kelHtml}
+        ${landCoverHtml}
+        ${hakAtasTanahHtml}
+        ${geotaggingBitungHtml}
+        ${failedServicesHtml}
+      </div>
+    `;
+    popup.setContent(content);
+    layer.bindPopup(content);
+
+    if (onDrawEstimation) {
+      const safeStats: HexbinStats = stats ?? {
+        countHex: 0,
+        totalLakiLaki: 0,
+        totalPerempuan: 0,
+        totalLansia: 0,
+        totalBalita: 0,
+        totalPd1: 0,
+        totalPd2: 0,
+        totalKeluarga: 0,
+      };
+
+      onDrawEstimation({
+        totalPopulasi: safeStats.totalLakiLaki + safeStats.totalPerempuan,
+        totalLakiLaki: safeStats.totalLakiLaki,
+        totalPerempuan: safeStats.totalPerempuan,
+        totalLansia: safeStats.totalLansia,
+        totalBalita: safeStats.totalBalita,
+        totalPd1: safeStats.totalPd1,
+        totalPd2: safeStats.totalPd2,
+        totalKeluarga: safeStats.totalKeluarga,
+        kelurahanDampak: kelList,
+        sekolahDampak: sekolahList,
+        failedServices: failedServices.length > 0 ? failedServices : undefined,
+      });
     }
   };
 

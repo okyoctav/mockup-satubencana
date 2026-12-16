@@ -16,6 +16,12 @@ export interface SekolahDampakItem {
   jmlPerpus?: number;
 }
 
+export interface EstimationServiceFailure {
+  id: string;
+  name: string;
+  reason: string;
+}
+
 export interface EstimationData {
   totalPopulasi: number;
   totalLakiLaki: number;
@@ -27,6 +33,7 @@ export interface EstimationData {
   totalKeluarga: number;
   kelurahanDampak?: { namaKelurahan: string; namaKecamatan: string; namaKabupaten: string; namaProvinsi: string; kodeKemendagri?: string }[];
   sekolahDampak?: SekolahDampakItem[];
+  failedServices?: EstimationServiceFailure[];
 }
 
 interface Props {

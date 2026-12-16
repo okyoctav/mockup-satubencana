@@ -47,6 +47,8 @@ import {
   RefreshCw,
   Handshake,
   HelpCircle,
+  AlertTriangle,
+  X,
 } from 'lucide-react';
 import DashboardIntroModal from '@/components/dashboard/DashboardIntroModal';
 
@@ -141,6 +143,7 @@ function DashboardPageInner() {
   const [activeFilter, setActiveFilter] = useState<FilterWilayah | null>(null);
   const [activeTab, setActiveTab] = useState<'map' | 'analytics' | 'models' | 'logistics' | 'medical' | 'infrastructure' | 'economic' | 'utilities' | 'routes' | 'ai' | 'gempa_ntt'>('map');
   const [drawEstimation, setDrawEstimation] = useState<EstimationData | null>(null);
+  const [dismissedEstimationAlert, setDismissedEstimationAlert] = useState(false);
   const [activeOverlays, setActiveOverlays] = useState<string[]>([]);
   const [allData, setAllData] = useState<Kejadian[]>(FALLBACK_KEJADIAN);
   const [kejadianLoading, setKejadianLoading] = useState(true);
@@ -940,6 +943,37 @@ function DashboardPageInner() {
           </div>
 
           {/* 3. TAB CONTENT SECTION */}
+          {drawEstimation?.failedServices && drawEstimation.failedServices.length > 0 && !dismissedEstimationAlert && (
+            <div
+              role="status"
+              className="rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 text-amber-950 shadow-sm flex items-start justify-between gap-3"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" aria-hidden="true" />
+                <div className="text-xs space-y-1 min-w-0">
+                  <div className="font-bold">
+                    Sebagian layanan estimasi cepat gagal dihubungi ({drawEstimation.failedServices.length} layanan), hasil dari layanan lain yang berhasil tetap digunakan.
+                  </div>
+                  <ul className="space-y-0.5 text-[11px] text-amber-900">
+                    {drawEstimation.failedServices.map((svc) => (
+                      <li key={svc.id}>
+                        • <span className="font-semibold">{svc.name}:</span> {svc.reason}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDismissedEstimationAlert(true)}
+                aria-label="Tutup pemberitahuan layanan gagal"
+                className="p-1 rounded-lg text-amber-800 hover:bg-amber-200/60 transition-colors cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" aria-hidden="true" />
+              </button>
+            </div>
+          )}
+
           <div className={activeTab === 'map' ? 'block' : 'hidden'}>
             <section className="grid grid-cols-1 lg:grid-cols-4 gap-6 transition-all duration-300">
               <div className="lg:col-span-3 min-h-[560px] bg-white rounded-2xl border-2 border-[#0a1e36]/20 shadow-md overflow-hidden relative group transition-all duration-300">
@@ -974,7 +1008,10 @@ function DashboardPageInner() {
                     onBmkgMarkerClick={(key) => setSelectedBmkgKey(key)}
                     bmkgShowSignal={bmkgShowSignal}
                     bmkgPreferredMode={bmkgPanelMode}
-                    onDrawEstimation={(stats) => setDrawEstimation(stats)}
+                    onDrawEstimation={(stats) => {
+                      setDrawEstimation(stats);
+                      setDismissedEstimationAlert(false);
+                    }}
                     onActiveOverlaysChange={(overlays) => setActiveOverlays(overlays)}
                   />
                 </div>
